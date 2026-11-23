@@ -11,8 +11,11 @@ doc: "https://url/to/documentation"
 bug-reports: "https://github.com/username/reponame/issues"
 depends: [
   "dune" {>= "3.19"}
-  "ocaml"
-  "forester" {= "5.0"}
+  "ocaml" {>= "5.4.0"}
+  "forester" {>= "6.0"}
+  "eio_main"
+  "ocamlfind"
+  "fmt"
   "odoc" {with-doc}
 ]
 build: [

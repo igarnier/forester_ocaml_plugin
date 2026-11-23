@@ -21,7 +21,10 @@
  (synopsis "Run OCaml code in Forester")
  (description "A plugin to execute and render snippets of OCaml in Forester")
  (depends
-   ocaml
-   (forester (= "5.0")))
+   (ocaml (>= 5.4.0))
+   (forester (>= 6.0))
+   eio_main
+   ocamlfind
+   fmt)
  (tags
   ("forester" "plugin")))

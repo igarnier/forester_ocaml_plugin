@@ -1,15 +1,17 @@
 module T = Forester_core.Types
 module V = Forester_core.Value
-module DSL = Forester_frontend.DSL
+module Plugin = Forester_compiler.Plugin
 module Read = Eio.Buf_read
 module Write = Eio.Buf_write
 
-let log to_logfile str =
-  Write.string to_logfile str ;
-  Write.string to_logfile "\n"
-
 let binary_name = "forester_ocaml_plugin_server"
 
+let log_file = "forester_ocaml_plugin.log"
+
+(* Upper bound on the size of a phrase or of its output. *)
+let max_message_size = 64 * 1024 * 1024
+
+(* Messages are strings prefixed by their length, as a big-endian uint64. *)
 let read_string =
   Read.bind Read.BE.uint64 @@ fun size -> Read.take (Int64.to_int size)
 
@@ -18,153 +20,177 @@ let write_string write msg =
   Write.BE.uint64 write len ;
   Write.string write msg
 
-let port_counter = ref 0
-
-let base_port = 31001
-
-let next_port () =
-  let c = !port_counter in
-  incr port_counter ;
-  base_port + c
-
-let text_content str = T.Content [T.Text str]
-
 let trim_opt str =
   let str = String.trim str in
   if String.length str = 0 then None else Some str
 
+let pre str = T.prim `Pre (T.Content [T.Text str])
+
 let code_block (snippet : string) (stdout : string option)
     (output : string option) =
-  let open DSL in
-  let maybe_stdout =
-    Option.bind stdout @@ fun stdout ->
-    Option.bind (trim_opt stdout) @@ fun stdout ->
-    Option.some (pre [txt stdout])
+  let maybe_stdout = Option.bind stdout trim_opt |> Option.map pre in
+  let maybe_output = Option.bind output trim_opt |> Option.map pre in
+  [pre (String.trim snippet)]
+  @ Option.to_list maybe_output
+  @ Option.to_list maybe_stdout
+
+type options = { no_stdout : bool; no_echo : bool; silent : bool }
+
+let parse_options (opt : V.t) =
+  let of_list opts =
+    let unknown =
+      List.filter
+        (fun opt -> not (List.mem opt [""; "no-stdout"; "no-echo"; "silent"]))
+        opts
+    in
+    match unknown with
+    | [] ->
+        Ok
+          { no_stdout = List.mem "no-stdout" opts;
+            no_echo = List.mem "no-echo" opts;
+            silent = List.mem "silent" opts
+          }
+    | _ ->
+        Error
+          (Printf.sprintf
+             "unknown option(s) %s; expected a comma-separated list of \
+              no-stdout, no-echo and silent"
+             (String.concat ", " unknown))
   in
-  let maybe_output = Option.map (fun output -> pre [txt output]) output in
-  let blocks =
-    [pre [txt (String.trim snippet)]]
-    @ Option.to_list maybe_output
-    @ Option.to_list maybe_stdout
+  match opt with
+  | V.Content (T.Content []) -> of_list []
+  | V.Content (T.Content [T.Text text]) ->
+      of_list (List.map String.trim (String.split_on_char ',' text))
+  | _ ->
+      Format.kasprintf
+        Result.error
+        "expected options formatted as text, got %a"
+        V.pp
+        opt
+
+(* The phrase may be split into several text nodes, e.g. around verbatim
+   fragments. *)
+let phrase_of_content (content : T.content) =
+  let rec loop acc = function
+    | [] -> Some (String.concat "" (List.rev acc))
+    | (T.Text txt | T.CDATA txt) :: rest -> loop (txt :: acc) rest
+    | _ -> None
   in
-  p blocks
+  loop [] (T.extract_content content)
 
-let redirect (sw : Eio.Switch.t) stdout stderr dst =
-  Eio.Fiber.fork_daemon ~sw (fun () ->
-      Eio.Std.Fiber.both
-        (fun () -> Eio.Flow.copy stdout dst)
-        (fun () -> Eio.Flow.copy stderr dst) ;
-      `Stop_daemon)
-
-let fork_server logger env sw ~stdout ~stderr port =
-  Eio.Fiber.fork_daemon ~sw (fun () ->
-      let proc_mgr = Eio.Stdenv.process_mgr env in
-      ignore
-      @@ Eio.Process.spawn
-           ~sw
-           ~stdout
-           ~stderr
-           proc_mgr
-           [binary_name; string_of_int port] ;
-      `Stop_daemon) ;
-  logger (Printf.sprintf "Started server on port %d" port)
-
-let plugin : Forester_compiler.Plugin.plugin =
- fun (env, sw) ->
-  (* Open log file *)
-  let path = Eio.Path.(Eio.Stdenv.cwd env / "forester_ocaml_plugin.log") in
-  let log_flow =
+let open_log env ~sw =
+  let path = Eio.Path.(Eio.Stdenv.cwd env / log_file) in
+  let flow =
     Eio.Path.open_out ~sw ~append:true ~create:(`If_missing 0o644) path
   in
-  Write.with_flow log_flow @@ fun log_writer ->
-  let logger = log log_writer in
-  let net = Eio.Stdenv.net env in
-  (* Each instance gets a fresh port.
-     Ideally we'd ask the OS for one but not clear how to do so in a portable way. *)
-  let port = next_port () in
-  let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
-  (* Spawn server for this instance *)
+  fun str -> Eio.Flow.copy_string (str ^ "\n") flow
+
+(* Log every line of [reader] until it is closed. *)
+let forward_lines ~sw ~log ~prefix reader =
+  Eio.Fiber.fork_daemon ~sw @@ fun () ->
+  let rec loop () =
+    match Read.line reader with
+    | line ->
+        log (prefix ^ line) ;
+        loop ()
+    | exception (End_of_file | Read.Buffer_limit_exceeded | Eio.Io _) -> ()
+  in
+  loop () ;
+  `Stop_daemon
+
+(* Each instance gets its own server, hence its own toplevel. The server is
+   killed when [sw] is released, i.e. once the tree is evaluated. *)
+let spawn_server ~env ~sw ~log =
+  let proc_mgr = Eio.Stdenv.process_mgr env in
   let (server_stdout, stdout) = Eio_unix.pipe sw in
   let (server_stderr, stderr) = Eio_unix.pipe sw in
-  fork_server logger env sw ~stdout ~stderr port ;
-  let from_server_pipe = Read.of_flow ~max_size:512 server_stdout in
-  begin
-    (* Read greeting from server. This also allows to synchronize with the server. *)
-    try Read.string "forester_ocaml_plugin_server: starting" from_server_pipe
-    with Failure _ | End_of_file ->
-      Forester_core.(
-        Reporter.fatal
-          (Reporter.Message.Plugin_initialization_error
-             (text_content "ocaml plugin: unexpected greeting from server")))
-  end ;
-  logger "Received server greeting - plugin initialization successful" ;
+  match Eio.Process.spawn ~sw proc_mgr ~stdout ~stderr [binary_name] with
+  | exception Eio.Io (err, _) ->
+      Format.kasprintf
+        Result.error
+        "could not start %s (is it installed and in PATH?): %a"
+        binary_name
+        Eio.Exn.pp_err
+        err
+  | _process -> (
+      (* Close our copy of the write ends, so that reading sees the end of the
+         stream if the server dies. *)
+      Eio.Flow.close stdout ;
+      Eio.Flow.close stderr ;
+      let from_stdout = Read.of_flow ~max_size:(1024 * 1024) server_stdout in
+      let from_stderr = Read.of_flow ~max_size:(1024 * 1024) server_stderr in
+      forward_lines ~sw ~log ~prefix:"server stderr: " from_stderr ;
+      (* The greeting tells which port the server listens on. *)
+      match Read.line from_stdout with
+      | exception End_of_file ->
+          Error
+            (Printf.sprintf
+               "%s exited before it started listening; see %s"
+               binary_name
+               log_file)
+      | greeting -> (
+          forward_lines ~sw ~log ~prefix:"server: " from_stdout ;
+          match
+            Scanf.sscanf_opt
+              greeting
+              "forester_ocaml_plugin_server: listening on port %d%!"
+              Fun.id
+          with
+          | None ->
+              Error
+                (Printf.sprintf "unexpected greeting from server: %S" greeting)
+          | Some port -> Ok port))
 
-  (* Redirect rest of server stdout to logfile *)
-  redirect sw server_stdout server_stderr log_flow ;
-
-  logger
-  @@ Format.asprintf "Connecting to server at %a..." Eio.Net.Sockaddr.pp addr ;
-  let flow = Eio.Net.connect ~sw net addr in
-
-  let parse_options opt =
-    match opt with
-    | V.Content (T.Content []) -> (false, false, false)
-    | V.Content (T.Content [T.Text text]) ->
-        let opts = String.split_on_char ',' text in
-        let no_stdout = List.mem "no-stdout" opts in
-        let no_echo = List.mem "no-echo" opts in
-        let silent = List.mem "silent" opts in
-        (no_stdout, no_echo, silent)
-    | _ ->
-        logger
-        @@ Format.asprintf
-             "Expected option formatted as text content, got %a"
-             Forester_core.Value.pp
-             opt ;
-        (false, false, false)
+let plugin : Plugin.t =
+ fun { env; sw } ->
+  let log = open_log env ~sw in
+  Result.bind (spawn_server ~env ~sw ~log) @@ fun port ->
+  let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+  log @@ Format.asprintf "Connecting to server at %a" Eio.Net.Sockaddr.pp addr ;
+  let flow = Eio.Net.connect ~sw (Eio.Stdenv.net env) addr in
+  let from_server = Read.of_flow flow ~max_size:max_message_size in
+  let execute text =
+    Write.with_flow flow (fun to_server -> write_string to_server text) ;
+    let captured_stdout = read_string from_server in
+    let captured_stderr = read_string from_server in
+    let output = read_string from_server in
+    (captured_stdout, captured_stderr, output)
   in
-
-  (* Before trying to connect, wait on server startup to finish. *)
-  let step : Forester_compiler.Plugin.step =
-   fun (args : V.t list) ->
-    match args with
-    | [opt; V.Content (T.Content [T.Text text])] -> (
-        let (no_stdout, no_echo, silent) = parse_options opt in
-        try
-          Write.with_flow flow @@ fun to_server ->
-          write_string to_server text ;
-          let from_server = Read.of_flow flow ~max_size:32768 in
-          let captured_stdout = read_string from_server in
-          let captured_stderr = read_string from_server in
-          let output = read_string from_server in
-          if silent then Result.ok (V.Content (T.Content []))
-          else begin
-            let code_block =
-              code_block
-                text
-                (if no_stdout then None else Some captured_stdout)
-                (if no_echo then None else Some output)
-            in
-            if String.length captured_stderr <> 0 then begin
-              Format.printf
-                "forester_ocaml_plugin: while processing \"%s\""
-                text ;
-              Format.printf
-                "forester_ocaml_plugin: stderr = \"%s\""
-                captured_stderr
-            end ;
-            Result.ok (V.Content (T.Content [code_block]))
-          end
-        with End_of_file ->
-          logger "End_of_file caught - continuing" ;
-          Result.ok (V.Content (T.Content [T.Text "End_of_file"])))
-    | _ ->
+  let step : Plugin.step = function
+    | [opt; V.Content code] -> (
+        Result.bind (parse_options opt) @@ fun { no_stdout; no_echo; silent } ->
+        match phrase_of_content code with
+        | None -> Error "expected the phrase to be plain text"
+        | Some text -> (
+            match execute text with
+            | exception (End_of_file | Eio.Io _) ->
+                Error
+                  (Printf.sprintf
+                     "lost connection to the OCaml toplevel; see %s"
+                     log_file)
+            | (captured_stdout, captured_stderr, output) ->
+                if String.length captured_stderr <> 0 then
+                  log
+                    (Printf.sprintf
+                       "while processing %S: stderr = %S"
+                       text
+                       captured_stderr) ;
+                if silent then Ok (V.Content (T.Content []))
+                else
+                  Ok
+                    (V.Content
+                       (T.Content
+                          (code_block
+                             text
+                             (if no_stdout then None else Some captured_stdout)
+                             (if no_echo then None else Some output))))))
+    | args ->
         Format.kasprintf
           Result.error
-          "Unhandled values: %a"
-          (Fmt.Dump.list Forester_core.Value.pp)
+          "expected options and a phrase, got %a"
+          (Fmt.Dump.list V.pp)
           args
   in
-  { Forester_compiler.Plugin.step_arity = 2; step }
+  Ok { Plugin.step_arity = 2; step }
 
-let () = Forester_compiler.Plugin.register "ocaml" plugin
+let () = Plugin.register "ocaml" plugin

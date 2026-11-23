@@ -98,15 +98,22 @@ module REPL = struct
       Topfind.load eff_packages
     with exn -> handle_findlib_error exn
 
+  (* Compiler errors (lexing, parsing, typing, linking...) all register a
+     printer with [Location]. *)
+  let report_exn exn =
+    match Location.error_of_exn exn with
+    | Some (`Ok report) ->
+        Format.kasprintf Result.error "%a" Location.print_report report
+    | Some `Already_displayed -> Error "error already displayed"
+    | None ->
+        Format.kasprintf
+          Result.error
+          "Exception caught during phrase evaluation (%s)\n"
+          (Printexc.to_string exn)
+
   let parse_phrase str =
     let lexbuf = Lexing.from_string str in
-    try Ok (!Toploop.parse_toplevel_phrase lexbuf)
-    with Syntaxerr.Error _ as e -> (
-      match Location.error_of_exn e with
-      | None -> Error "Unhandled parse error"
-      | Some (`Ok err) ->
-          Format.kasprintf Result.error "%a" Location.print_report err
-      | Some `Already_displayed -> Error "Already displayed")
+    try Ok (!Toploop.parse_toplevel_phrase lexbuf) with exn -> report_exn exn
 
   let execute_phrase handle str =
     Capture.capture handle @@ fun () ->
@@ -118,18 +125,7 @@ module REPL = struct
         Toploop.preprocess_phrase output_fmtr toplevel_phrase
       in
       Ok (Toploop.execute_phrase true output_fmtr toplevel_phrase, output_buf)
-    with
-    | Typecore.Error (loc, env, err) ->
-        let report = Typecore.report_error ~loc env err in
-        Format.kasprintf Result.error "%a" Location.print_report report
-    | Env.Error err -> Format.kasprintf Result.error "%a" Env.report_error err
-    | Symtable.Error err ->
-        Format.kasprintf Result.error "%a" Symtable.report_error err
-    | exn ->
-        Format.kasprintf
-          Result.error
-          "Exception caught during phrase evaluation (%s)\n"
-          (Printexc.to_string exn)
+    with exn -> report_exn exn
 end
 
 (* Prefix all trace output with "server: " *)
@@ -146,7 +142,10 @@ let write_string write msg =
   Write.BE.uint64 write len ;
   Write.string write msg
 
-(* Read one line from [client] and respond with "OK". *)
+let max_message_size = 64 * 1024 * 1024
+
+(* Execute each phrase sent by the client, and respond with the captured
+   stdout, stderr and toplevel output. *)
 let handle_client flow addr =
   let capture_handle = Capture.create () in
   let stdout_tmp_file_name =
@@ -179,8 +178,8 @@ let handle_client flow addr =
   traceln "Using %s as stdout buffer file" stdout_tmp_file_name ;
   traceln "Using %s as stderr buffer file" stderr_tmp_file_name ;
 
+  let from_client = Read.of_flow flow ~max_size:max_message_size in
   let rec loop () =
-    let from_client = Read.of_flow flow ~max_size:32768 in
     let input = read_string from_client in
     begin
       Write.with_flow flow @@ fun writer ->
@@ -214,37 +213,34 @@ let run socket =
     ~on_error:(traceln "Error handling connection: %a" Fmt.exn)
     ~max_connections:1
 
-let usage () =
-  Format.eprintf "usage: `forester_ocaml_plugin_server <port number>`@."
-
 let () =
-  match Array.to_list Sys.argv with
-  | [] | [_] | _ :: _ :: _ :: _ ->
-      Format.eprintf
-        "forester_ocaml_plugin_server: invalid invocation, exiting@." ;
-      usage () ;
-      exit 1
-  | [_; port] -> (
-      let error () =
-        Format.eprintf
-          "forester_ocaml_plugin_server: '%s' is not a valid port, exiting@."
-          port ;
-        usage () ;
-        exit 1
+  match Sys.argv with
+  | [| _ |] ->
+      Eio_main.run @@ fun env ->
+      let net = Eio.Stdenv.net env in
+      Switch.run ~name:"server" @@ fun sw ->
+      (* Let the OS pick a free port, and tell the client which one. *)
+      let listening_socket =
+        Eio.Net.listen
+          net
+          ~sw
+          ~reuse_addr:true
+          ~backlog:1
+          (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
       in
-      match int_of_string port with
-      | exception Failure _ -> error ()
-      | i when i <= 0 -> error ()
-      | port ->
-          let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
-          Eio_main.run @@ fun env ->
-          let net = Eio.Stdenv.net env in
-          Switch.run ~name:"server" @@ fun sw ->
-          let listening_socket =
-            Eio.Net.listen net ~sw ~reuse_addr:true ~backlog:1 addr
-          in
-          let greeting = "forester_ocaml_plugin_server: starting" in
-          Write.with_flow env#stdout @@ fun stdout ->
-          Write.string stdout greeting ;
-          (* Start processing *)
-          run listening_socket)
+      let port =
+        match Eio.Net.listening_addr listening_socket with
+        | `Tcp (_, port) -> port
+        | `Unix _ -> assert false
+      in
+      Eio.Flow.copy_string
+        (Printf.sprintf
+           "forester_ocaml_plugin_server: listening on port %d\n"
+           port)
+        (Eio.Stdenv.stdout env) ;
+      run listening_socket
+  | _ ->
+      Format.eprintf
+        "usage: forester_ocaml_plugin_server@.This program is started by the \
+         forester OCaml plugin, and takes no arguments.@." ;
+      exit 1
